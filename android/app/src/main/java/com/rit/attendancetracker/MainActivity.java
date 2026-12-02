@@ -12,6 +12,7 @@ import android.net.ConnectivityManager;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -81,6 +82,8 @@ public class MainActivity extends AppCompatActivity {
 
     private String pendingGeoOrigin = null;
     private GeolocationPermissions.Callback pendingGeoCallback = null;
+    private boolean pendingSatelliteGpsRequest = false;
+    private SatelliteGpsManager satelliteGpsManager;
 
     private ActivityResultLauncher<IntentSenderRequest> phoneNumberHintLauncher;
     private ActivityResultLauncher<String[]> locationPermissionLauncher;
@@ -90,6 +93,7 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        satelliteGpsManager = new SatelliteGpsManager(this);
         bindViews();
         registerActivityResultLaunchers();
         configureWebView();
@@ -154,12 +158,24 @@ public class MainActivity extends AppCompatActivity {
         locationPermissionLauncher = registerForActivityResult(
                 new ActivityResultContracts.RequestMultiplePermissions(),
                 permissions -> {
+                    boolean fine = Boolean.TRUE.equals(permissions.get(Manifest.permission.ACCESS_FINE_LOCATION));
+                    boolean coarse = Boolean.TRUE.equals(permissions.get(Manifest.permission.ACCESS_COARSE_LOCATION));
+
                     if (pendingGeoCallback != null && pendingGeoOrigin != null) {
-                        boolean fine = Boolean.TRUE.equals(permissions.get(Manifest.permission.ACCESS_FINE_LOCATION));
-                        boolean coarse = Boolean.TRUE.equals(permissions.get(Manifest.permission.ACCESS_COARSE_LOCATION));
                         pendingGeoCallback.invoke(pendingGeoOrigin, fine || coarse, false);
                         pendingGeoCallback = null;
                         pendingGeoOrigin = null;
+                    }
+
+                    if (pendingSatelliteGpsRequest) {
+                        pendingSatelliteGpsRequest = false;
+                        if (fine) {
+                            acquireSatelliteGpsFix();
+                        } else {
+                            notifyWebSatelliteGpsError(
+                                    "PERMISSION_DENIED",
+                                    "Precise location permission is required to read satellite GPS altitude for floor detection.");
+                        }
                     }
                 }
         );
@@ -553,6 +569,113 @@ public class MainActivity extends AppCompatActivity {
         );
     }
 
+    public void handleRequestSatelliteGpsFix() {
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (!satelliteGpsManager.hasFineLocationPermission()) {
+            pendingSatelliteGpsRequest = true;
+            if (shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                new MaterialAlertDialogBuilder(this)
+                        .setTitle("Location Permission Required")
+                        .setMessage("Precise satellite GPS access is required to detect your building block and floor number during attendance registration.")
+                        .setPositiveButton("Grant Permission", (d, which) -> locationPermissionLauncher.launch(new String[]{
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION
+                        }))
+                        .setNegativeButton("Cancel", (d, which) -> {
+                            pendingSatelliteGpsRequest = false;
+                            notifyWebSatelliteGpsError("PERMISSION_DENIED", "Location permission is required to record attendance.");
+                        })
+                        .setOnCancelListener(d -> {
+                            pendingSatelliteGpsRequest = false;
+                            notifyWebSatelliteGpsError("PERMISSION_DENIED", "Location permission is required to record attendance.");
+                        })
+                        .show();
+            } else {
+                locationPermissionLauncher.launch(new String[]{
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION
+                });
+            }
+            return;
+        }
+
+        if (!satelliteGpsManager.isGpsEnabled()) {
+            new MaterialAlertDialogBuilder(this)
+                    .setTitle("GPS Disabled")
+                    .setMessage("Satellite GPS is currently turned off. Please enable Location Services (GPS) to detect your block and floor.")
+                    .setPositiveButton("Open Settings", (d, which) -> openDeviceLocationSettings())
+                    .setNegativeButton("Cancel", null)
+                    .show();
+            notifyWebSatelliteGpsError("GPS_DISABLED", "GPS is disabled. Please enable Location Services (GPS) and try again.");
+            return;
+        }
+
+        acquireSatelliteGpsFix();
+    }
+
+    private void acquireSatelliteGpsFix() {
+        satelliteGpsManager.requestFreshFix(new SatelliteGpsManager.Callback() {
+            @Override
+            public void onFixAcquired(double latitude, double longitude, double altitudeMeters, Float verticalAccuracyMeters) {
+                try {
+                    JSONObject payload = new JSONObject();
+                    payload.put("latitude", latitude);
+                    payload.put("longitude", longitude);
+                    payload.put("altitude", altitudeMeters);
+                    if (verticalAccuracyMeters != null) {
+                        payload.put("verticalAccuracyMeters", verticalAccuracyMeters.doubleValue());
+                    } else {
+                        payload.put("verticalAccuracyMeters", JSONObject.NULL);
+                    }
+                    payload.put("provider", "gps");
+                    payload.put("altitudeReference", "WGS84");
+                    notifyWebSatelliteGpsSuccess(payload.toString());
+                } catch (Exception e) {
+                    notifyWebSatelliteGpsError("GPS_ERROR", "Failed to serialize GPS fix.");
+                }
+            }
+
+            @Override
+            public void onError(@NonNull String errorCode, @NonNull String message) {
+                notifyWebSatelliteGpsError(errorCode, message);
+            }
+        });
+    }
+
+    public void handleCancelSatelliteGpsFix() {
+        pendingSatelliteGpsRequest = false;
+        if (satelliteGpsManager != null) {
+            satelliteGpsManager.stop();
+        }
+    }
+
+    public void openDeviceLocationSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void notifyWebSatelliteGpsSuccess(@NonNull String jsonPayload) {
+        if (webView == null || !isTrustedOrigin()) return;
+        webView.evaluateJavascript(
+                "if (window.onNativeSatelliteGpsSuccess) { window.onNativeSatelliteGpsSuccess(" + jsonPayload + "); }",
+                null
+        );
+    }
+
+    private void notifyWebSatelliteGpsError(@NonNull String code, @NonNull String message) {
+        if (webView == null || !isTrustedOrigin()) return;
+        String quotedCode = JSONObject.quote(code);
+        String quotedMsg = JSONObject.quote(message);
+        webView.evaluateJavascript(
+                "if (window.onNativeSatelliteGpsError) { window.onNativeSatelliteGpsError(" + quotedCode + ", " + quotedMsg + "); }",
+                null
+        );
+    }
+
     private String getTodayIst() {
         SimpleDateFormat sdf = new SimpleDateFormat("yyyy-MM-dd", Locale.US);
         sdf.setTimeZone(TimeZone.getTimeZone("Asia/Kolkata"));
@@ -674,6 +797,9 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onPause() {
         super.onPause();
+        if (satelliteGpsManager != null) {
+            satelliteGpsManager.stop();
+        }
         CookieManager.getInstance().flush();
     }
 
@@ -685,6 +811,9 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        if (satelliteGpsManager != null) {
+            satelliteGpsManager.stop();
+        }
         if (webView != null) {
             webView.removeJavascriptInterface("AndroidBridge");
             webView.destroy();

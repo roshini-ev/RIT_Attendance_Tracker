@@ -34,8 +34,8 @@ class TestRemarkSystemRebuild(unittest.TestCase):
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = "Staff Presence"
-            ws.append(["Staff ID", "Phone Number", "Date", "Time", "Block"])
-            ws.append(["STAFF030", "Unavailable", "2026-09-22", "23:15:39", "A / Admin Block"])
+            ws.append(["Staff ID", "Phone Number", "Date", "Time", "Block", "Floor Number"])
+            ws.append(["STAFF030", "Unavailable", "2026-09-22", "23:15:39", "A / Admin Block", "Unknown"])
             wb.save("staff_presence.xlsx")
             wb.save("staff_presence_latest.xlsx")
         except Exception:
@@ -225,7 +225,7 @@ class TestRemarkSystemRebuild(unittest.TestCase):
 
         # Ensure "Remark" is NOT in the attendance headers
         self.assertNotIn("Remark", headers, "Attendance Excel file must NOT contain a Remark column!")
-        self.assertEqual(headers, ["Staff ID", "Phone Number", "Date", "Time", "Block"])
+        self.assertEqual(headers, ["Staff ID", "Phone Number", "Date", "Time", "Block", "Floor Number"])
 
         # Ensure no remark text leaked into attendance cells
         for row in ws.iter_rows(min_row=2, values_only=True):

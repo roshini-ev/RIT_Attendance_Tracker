@@ -8,10 +8,22 @@ declare global {
       onStaffLoggedOut: () => void;
       requestPhoneNumberHint: () => void;
       getSelectedPhoneNumber: () => string;
+      requestSatelliteGpsFix?: () => void;
+      cancelSatelliteGpsFix?: () => void;
+      openLocationSettings?: () => void;
     };
     onNativePhoneSelected?: (phone: string) => void;
     onNativePhoneCleared?: () => void;
     onNativePhoneCancelled?: () => void;
+    onNativeSatelliteGpsSuccess?: (fix: {
+      latitude: number;
+      longitude: number;
+      altitude: number;
+      verticalAccuracyMeters?: number | null;
+      provider?: string;
+      altitudeReference?: string;
+    }) => void;
+    onNativeSatelliteGpsError?: (code: string, message: string) => void;
   }
 }
 
@@ -46,6 +58,14 @@ export default function App() {
 
   const [hasPushed, setHasPushed] = useState<boolean>(false);
   const [isPushing, setIsPushing] = useState<boolean>(false);
+  const [pushStepStatus, setPushStepStatus] = useState<string | null>(null);
+  const [pushSuccessDetails, setPushSuccessDetails] = useState<{
+    staffId: string;
+    block: string;
+    floor: string;
+    altitude: number | null;
+    timestamp: string;
+  } | null>(null);
   const [remarkText, setRemarkText] = useState<string>('');
   const [isSubmittingRemark, setIsSubmittingRemark] = useState<boolean>(false);
   const [remarkStatus, setRemarkStatus] = useState<{ message: string; isError: boolean } | null>(null);
@@ -93,6 +113,8 @@ export default function App() {
     setStaffId(null);
     setHasPushed(false);
     setIsPushing(false);
+    setPushStepStatus(null);
+    setPushSuccessDetails(null);
     setRemarkText('');
     setIsSubmittingRemark(false);
     setRemarkStatus(null);
@@ -224,6 +246,91 @@ export default function App() {
     }
   };
 
+  const processAttendanceWithFix = async (
+    latitude: number,
+    longitude: number,
+    altitude: number | null,
+    verticalAccuracyMeters: number | null,
+    phoneToSubmit: string
+  ) => {
+    if (!staffId) return;
+
+    try {
+      // Step 2: Identify block using existing geofencing
+      setPushStepStatus('Detecting block...');
+      let detectedBlock = 'Outside';
+      try {
+        const blockRes = await fetch('/api/detect-block', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ latitude, longitude }),
+        });
+        if (!blockRes.ok) {
+          throw new Error('Block detection failed.');
+        }
+        const blockData = await blockRes.json();
+        detectedBlock = blockData.block || 'Outside';
+
+        // Step 3/4/5: Detect floor from central block-wise configuration if inside a valid block
+        if (detectedBlock !== 'Outside') {
+          setPushStepStatus('Detecting floor...');
+        }
+      } catch {
+        setIsPushing(false);
+        setPushStepStatus(null);
+        setErrorMessage('Backend unavailable. Could not detect block.');
+        return;
+      }
+
+      // Step 6: Register attendance (backend verifies block, floor, and updates Excel + Google Sheets)
+      setPushStepStatus('Registering attendance...');
+      const response = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          staffId,
+          latitude,
+          longitude,
+          altitude,
+          verticalAccuracyMeters,
+          phoneNumber: phoneToSubmit,
+          androidApp: isAndroid,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (response.ok && data.success) {
+        setHasPushed(true);
+        setIsPushing(false);
+        setPushStepStatus(null);
+        const today = new Date().toISOString().slice(0, 10);
+        localStorage.setItem(`pushed_${staffId}`, today);
+        setErrorMessage(null);
+        setPushSuccessDetails({
+          staffId: data.staff_id || staffId,
+          block: data.block || detectedBlock,
+          floor: data.floor_number || 'Unknown',
+          altitude: typeof data.altitude === 'number' ? data.altitude : altitude,
+          timestamp: data.time || new Date().toLocaleTimeString(),
+        });
+      } else {
+        setIsPushing(false);
+        setPushStepStatus(null);
+        if (data.alreadyPushed) {
+          setHasPushed(true);
+        }
+        setErrorMessage(data.message || data.error || 'Failed to record attendance.');
+      }
+    } catch {
+      setIsPushing(false);
+      setPushStepStatus(null);
+      setErrorMessage('Backend unavailable. Please try again.');
+    }
+  };
+
   const handlePush = () => {
     if (hasPushed || isPushing || !staffId) return;
 
@@ -245,55 +352,59 @@ export default function App() {
     }
 
     setErrorMessage(null);
+    setPushSuccessDetails(null);
+    setIsPushing(true);
+
+    // Prefer native Android GPS_PROVIDER satellite acquisition when running in the Android APK
+    if (isAndroid && window.AndroidBridge?.requestSatelliteGpsFix) {
+      setPushStepStatus('Reading satellite GPS altitude...');
+      window.onNativeSatelliteGpsSuccess = (fix) => {
+        delete window.onNativeSatelliteGpsSuccess;
+        delete window.onNativeSatelliteGpsError;
+        processAttendanceWithFix(
+          fix.latitude,
+          fix.longitude,
+          typeof fix.altitude === 'number' ? fix.altitude : null,
+          typeof fix.verticalAccuracyMeters === 'number' ? fix.verticalAccuracyMeters : null,
+          phoneToSubmit
+        );
+      };
+      window.onNativeSatelliteGpsError = (_code, message) => {
+        delete window.onNativeSatelliteGpsSuccess;
+        delete window.onNativeSatelliteGpsError;
+        setIsPushing(false);
+        setPushStepStatus(null);
+        setErrorMessage(message || 'Unable to acquire satellite GPS fix.');
+      };
+      try {
+        window.AndroidBridge.requestSatelliteGpsFix();
+      } catch {
+        delete window.onNativeSatelliteGpsSuccess;
+        delete window.onNativeSatelliteGpsError;
+        setIsPushing(false);
+        setPushStepStatus(null);
+        setErrorMessage('Unable to start satellite GPS acquisition.');
+      }
+      return;
+    }
 
     if (!navigator.geolocation) {
+      setIsPushing(false);
       setErrorMessage('Unable to determine your location. Please try again.');
       return;
     }
 
-    setIsPushing(true);
-
+    setPushStepStatus('Reading satellite GPS altitude...');
     navigator.geolocation.getCurrentPosition(
-      async (position) => {
+      (position) => {
         const latitude = position.coords.latitude;
         const longitude = position.coords.longitude;
-
-        try {
-          const response = await fetch('/api/push', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            credentials: 'same-origin',
-            body: JSON.stringify({
-              staffId,
-              latitude,
-              longitude,
-              phoneNumber: phoneToSubmit,
-              androidApp: isAndroid,
-            }),
-          });
-
-          const data = await response.json();
-
-          if (response.ok && data.success) {
-            setHasPushed(true);
-            setIsPushing(false);
-            const today = new Date().toISOString().slice(0, 10);
-            localStorage.setItem(`pushed_${staffId}`, today);
-            setErrorMessage(null);
-          } else {
-            setIsPushing(false);
-            if (data.alreadyPushed) {
-              setHasPushed(true);
-            }
-            setErrorMessage(data.message || data.error || 'Failed to record push.');
-          }
-        } catch {
-          setIsPushing(false);
-          setErrorMessage('Unable to record location. Please try again.');
-        }
+        const altitude = typeof position.coords.altitude === 'number' ? position.coords.altitude : null;
+        processAttendanceWithFix(latitude, longitude, altitude, null, phoneToSubmit);
       },
       (geoError) => {
         setIsPushing(false);
+        setPushStepStatus(null);
         if (geoError.code === geoError.PERMISSION_DENIED) {
           setErrorMessage('Location required');
         } else {
@@ -302,7 +413,7 @@ export default function App() {
       },
       {
         enableHighAccuracy: true,
-        timeout: 15000,
+        timeout: 20000,
         maximumAge: 0,
       }
     );
@@ -531,13 +642,46 @@ export default function App() {
           {hasPushed ? 'PUSHED' : isPushing ? '...' : 'PUSH'}
         </button>
 
-        {/* Minimal error notification */}
+        {/* Processing step status or error notification */}
+        {pushStepStatus && (
+          <div
+            id="pushStepStatus"
+            className="mt-2 text-xs font-semibold text-sky-700 min-h-4 max-w-xs"
+          >
+            {pushStepStatus}
+          </div>
+        )}
+
         <div
           id="errorMessage"
           className="mt-1.5 text-xs font-medium text-red-500 min-h-4 max-w-xs"
         >
           {errorMessage || ''}
         </div>
+
+        {pushSuccessDetails && (
+          <div
+            id="pushSuccessCard"
+            className="mt-2 w-full p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-left text-xs text-emerald-900 space-y-0.5"
+          >
+            <div className="font-bold text-emerald-800 text-center mb-1">
+              ATTENDANCE REGISTERED SUCCESSFULLY
+            </div>
+            <div><strong>Staff ID:</strong> {pushSuccessDetails.staffId}</div>
+            <div><strong>Block:</strong> {pushSuccessDetails.block}</div>
+            <div>
+              <strong>Floor:</strong>{' '}
+              <span className={pushSuccessDetails.floor === 'Unknown' ? 'text-amber-700 font-bold' : ''}>
+                {pushSuccessDetails.floor}
+              </span>
+            </div>
+            <div>
+              <strong>GPS Altitude:</strong>{' '}
+              {pushSuccessDetails.altitude !== null ? `${pushSuccessDetails.altitude.toFixed(2)} m` : 'Unavailable'}
+            </div>
+            <div><strong>Timestamp:</strong> {pushSuccessDetails.timestamp}</div>
+          </div>
+        )}
 
         {/* Staff Remarks Section DIRECTLY BELOW PUSH Button */}
         <div id="staffRemarksSection" className="w-full mt-2.5 flex flex-col text-left">

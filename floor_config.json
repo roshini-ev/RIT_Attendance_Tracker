@@ -1,0 +1,24 @@
+{
+  "altitude_reference": "WGS84_ELLIPSOID",
+  "unit": "meters",
+  "blocks": {
+    "A / Admin Block": [
+      {
+        "block_name": "A / Admin Block",
+        "floor_number": "1",
+        "floor_label": "First Floor",
+        "min_altitude": 46.0,
+        "max_altitude": 49.0,
+        "max_inclusive": false
+      },
+      {
+        "block_name": "A / Admin Block",
+        "floor_number": "2",
+        "floor_label": "Second Floor",
+        "min_altitude": 49.0,
+        "max_altitude": 52.0,
+        "max_inclusive": true
+      }
+    ]
+  }
+}

@@ -23,8 +23,8 @@ function doGet() {
 
 function ensureAttendanceHeaders_(sheet) {
   if (!sheet.getRange('A1').getValue()) {
-    sheet.appendRow(['Staff ID', 'Phone Number', 'Date', 'Time', 'Block']);
-    sheet.getRange(1, 1, 1, 5).setFontWeight('bold');
+    sheet.appendRow(['Staff ID', 'Phone Number', 'Date', 'Time', 'Block', 'Floor Number']);
+    sheet.getRange(1, 1, 1, 6).setFontWeight('bold');
     return;
   }
 
@@ -45,6 +45,17 @@ function ensureAttendanceHeaders_(sheet) {
     });
   }
 
+  // Remove any previously added Remark column from attendance sheet
+  var remarkIdx = normHeaders.indexOf('remark');
+  if (remarkIdx !== -1) {
+    sheet.deleteColumn(remarkIdx + 1);
+    lastCol = Math.max(sheet.getLastColumn(), 1);
+    rawHeaders = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+    normHeaders = rawHeaders.map(function (h) {
+      return String(h || '').trim().toLowerCase();
+    });
+  }
+
   // Upgrade legacy 3-column sheet (Staff ID, Time, Block)
   if (normHeaders.indexOf('phone number') === -1 && normHeaders.indexOf('date') === -1 && normHeaders[1] === 'time') {
     sheet.insertColumnBefore(2);
@@ -57,8 +68,18 @@ function ensureAttendanceHeaders_(sheet) {
     sheet.getRange('B1').setValue('Phone Number');
   }
 
+  // Re-read headers and add Floor Number column if missing (never duplicate)
+  lastCol = Math.max(sheet.getLastColumn(), 1);
+  rawHeaders = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+  normHeaders = rawHeaders.map(function (h) {
+    return String(h || '').trim().toLowerCase();
+  });
+  if (normHeaders.indexOf('floor number') === -1 && normHeaders.indexOf('floor') === -1) {
+    sheet.getRange(1, lastCol + 1).setValue('Floor Number');
+  }
+
   // Format header row bold
-  sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 5)).setFontWeight('bold');
+  sheet.getRange(1, 1, 1, Math.max(sheet.getLastColumn(), 6)).setFontWeight('bold');
 }
 
 function doPost(e) {
@@ -69,6 +90,7 @@ function doPost(e) {
     var date = String(payload.date || Utilities.formatDate(new Date(), 'Asia/Kolkata', 'yyyy-MM-dd')).trim();
     var time = String(payload.time || '').trim();
     var block = String(payload.block || 'Outside').trim();
+    var floorNumber = String(payload.floor_number || payload.floorNumber || 'Unknown').trim() || 'Unknown';
 
     if (!staffId) {
       throw new Error('Missing staff_id in request body');
@@ -79,7 +101,7 @@ function doPost(e) {
 
     ensureAttendanceHeaders_(sheet);
 
-    var lastCol = Math.max(sheet.getLastColumn(), 5);
+    var lastCol = Math.max(sheet.getLastColumn(), 6);
     var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
       return String(h || '').trim().toLowerCase();
     });
@@ -97,6 +119,8 @@ function doPost(e) {
         rowValues[i] = time;
       } else if (h === 'block' || h === 'detected block' || h === 'location') {
         rowValues[i] = block;
+      } else if (h === 'floor number' || h === 'floor') {
+        rowValues[i] = floorNumber;
       } else {
         rowValues[i] = '';
       }
@@ -108,6 +132,10 @@ function doPost(e) {
     if (phoneColIndex > 0) {
       // Preserve leading '+' (e.g. +919876543210) as plain text instead of formula/scientific notation
       sheet.getRange(newRowIndex, phoneColIndex).setNumberFormat('@').setValue(phoneNumber);
+    }
+    var floorColIndex = headers.indexOf('floor number') + 1;
+    if (floorColIndex > 0) {
+      sheet.getRange(newRowIndex, floorColIndex).setNumberFormat('@').setValue(floorNumber);
     }
 
     return ContentService.createTextOutput(

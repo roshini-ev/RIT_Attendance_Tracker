@@ -43,6 +43,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 
 from geofence import detect_location
+import floor_detector
 import remarks_sheet
 
 app = Flask(__name__)
@@ -53,7 +54,7 @@ DUMMY_STAFF = {f"STAFF{i:03d}": "staff123" for i in range(1, 51)}
 DUMMY_STAFF["HOD01"] = "staff123"
 
 # Pure Attendance Headers - Remarks are stored in a completely separate spreadsheet
-EXCEL_HEADERS = ["Staff ID", "Phone Number", "Date", "Time", "Block"]
+EXCEL_HEADERS = ["Staff ID", "Phone Number", "Date", "Time", "Block", "Floor Number"]
 
 # Indian Standard Time (IST, UTC+05:30) for precise daily cutoff at 00:00 midnight
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -118,7 +119,7 @@ def has_pushed_today(staff_id: str) -> bool:
     return False
 
 
-def record_push_today(staff_id: str, timestamp: str, block: str, lat: float = None, lon: float = None, phone_number: str = "Unavailable"):
+def record_push_today(staff_id: str, timestamp: str, block: str, lat: float = None, lon: float = None, phone_number: str = "Unavailable", floor_number: str = "Unknown"):
     """Mark a specific staff member as having pushed today."""
     sid = str(staff_id).strip().upper()
     today = get_today_ist()
@@ -141,6 +142,7 @@ def record_push_today(staff_id: str, timestamp: str, block: str, lat: float = No
             "date": today,
             "timestamp": timestamp,
             "location": block,
+            "floorNumber": floor_number,
         }
         if lat is not None and lon is not None:
             entry["latitude"] = lat
@@ -173,7 +175,7 @@ def get_google_sheet_webhook() -> str:
     return DEFAULT_GOOGLE_SHEET_WEBHOOK
 
 
-def sync_to_google_sheet(staff_id: str, phone_number: str, date_str: str, timestamp: str, block: str) -> bool:
+def sync_to_google_sheet(staff_id: str, phone_number: str, date_str: str, timestamp: str, block: str, floor_number: str = "Unknown") -> bool:
     """Append one punch row to the linked Attendance Google Sheet via its Apps Script webhook."""
     webhook_url = get_google_sheet_webhook()
     if not webhook_url:
@@ -186,6 +188,7 @@ def sync_to_google_sheet(staff_id: str, phone_number: str, date_str: str, timest
         "date": date_str,
         "time": timestamp,
         "block": block,
+        "floor_number": floor_number,
     }).encode("utf-8")
 
     req = urllib.request.Request(
@@ -196,8 +199,14 @@ def sync_to_google_sheet(staff_id: str, phone_number: str, date_str: str, timest
     try:
         with urllib.request.urlopen(req, timeout=25) as resp:
             body = resp.read().decode("utf-8", errors="ignore")
-            print(f"[Google Sheet Attendance] Synced {staff_id} ({timestamp}, {block}): HTTP {resp.status} - {body}")
-            return True
+            print(f"[Google Sheet Attendance] Synced {staff_id} ({timestamp}, {block}, Floor: {floor_number}): HTTP {resp.status} - {body}")
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict) and parsed.get("success") is False:
+                    return False
+            except ValueError:
+                pass
+            return 200 <= resp.status < 300
     except Exception as e:
         print(f"[Google Sheet Attendance] Sync failed for {staff_id}: {e}")
         return False
@@ -243,6 +252,7 @@ EXCEL_COLUMN_WIDTHS = {
     "C": 14,  # Date
     "D": 12,  # Time
     "E": 26,  # Block
+    "F": 16,  # Floor Number
 }
 
 
@@ -254,24 +264,26 @@ def style_excel_sheet(ws) -> None:
         cell.font = Font(bold=True)
     for row in ws.iter_rows(min_row=2):
         for idx, cell in enumerate(row):
-            if idx in (0, 1, 2, 3):  # Staff ID, Phone Number, Date, Time
+            if idx in (0, 1, 2, 3, 5):  # Staff ID, Phone Number, Date, Time, Floor Number
                 cell.number_format = "@"
 
 
 def build_excel_workbook(records) -> Workbook:
-    """Create a styled 5-column attendance workbook from records."""
+    """Create a styled 6-column attendance workbook from records."""
     wb = Workbook()
     ws = wb.active
     ws.title = "Staff Presence"
     ws.append(EXCEL_HEADERS)
     for r in records:
         block_val = r.get("block") if r.get("block") else "Outside"
+        floor_val = r.get("floor_number") if r.get("floor_number") else "Unknown"
         ws.append([
             r.get("staff_id", ""),
             r.get("phone_number", "Unavailable"),
             r.get("date", ""),
             r.get("time", ""),
             block_val,
+            floor_val,
         ])
     style_excel_sheet(ws)
     return wb
@@ -313,6 +325,8 @@ def init_excel_file():
                     time_val = str(row[3]).strip() if len(row) > 3 and row[3] is not None else ""
                     raw_block = str(row[4]).strip() if len(row) > 4 and row[4] is not None else "Outside"
                     block = raw_block if raw_block and raw_block.lower() != "none" else "Outside"
+                    raw_floor = str(row[5]).strip() if len(row) > 5 and row[5] is not None else "Unknown"
+                    floor_val = raw_floor if raw_floor and raw_floor.lower() != "none" else "Unknown"
                     if date_val and date_val.lower() != "none" and len(date_val) >= 8:
                         attendance_records.append({
                             "staff_id": sid,
@@ -320,6 +334,7 @@ def init_excel_file():
                             "date": date_val,
                             "time": time_val,
                             "block": block,
+                            "floor_number": floor_val,
                         })
         except Exception as e:
             print(f"Error inspecting Excel file: {e}")
@@ -333,7 +348,7 @@ def init_excel_file():
         print(f"Note: Could not write Excel to disk ({e}), will use in-memory generation.")
 
 
-def append_excel_record(staff_id: str, phone_number: str, date_str: str, timestamp: str, block: str):
+def append_excel_record(staff_id: str, phone_number: str, date_str: str, timestamp: str, block: str, floor_number: str = "Unknown"):
     """Append an attendance punch record to in-memory store and to disk Excel file."""
     attendance_records.append({
         "staff_id": staff_id,
@@ -341,6 +356,7 @@ def append_excel_record(staff_id: str, phone_number: str, date_str: str, timesta
         "date": date_str,
         "time": timestamp,
         "block": block,
+        "floor_number": floor_number,
     })
 
     writable_path = get_excel_file_path()
@@ -351,7 +367,7 @@ def append_excel_record(staff_id: str, phone_number: str, date_str: str, timesta
         else:
             wb = load_workbook(writable_path)
             ws = wb.active
-        ws.append([staff_id, phone_number, date_str, timestamp, block])
+        ws.append([staff_id, phone_number, date_str, timestamp, block, floor_number])
         style_excel_sheet(ws)
         wb.save(writable_path)
     except Exception as e:
@@ -427,6 +443,53 @@ def api_status():
     })
 
 
+@app.route("/api/floor-config", methods=["GET"])
+def api_floor_config():
+    """Return central block-wise floor altitude configuration."""
+    block = request.args.get("block")
+    cfg = floor_detector.load_floor_config()
+    if block:
+        ranges = floor_detector.get_block_floor_ranges(block)
+        return jsonify({
+            "success": True,
+            "block": str(block).strip(),
+            "altitude_reference": cfg.get("altitude_reference", "WGS84_ELLIPSOID"),
+            "unit": cfg.get("unit", "meters"),
+            "configured": len(ranges) > 0,
+            "ranges": ranges,
+        })
+    return jsonify({
+        "success": True,
+        "altitude_reference": cfg.get("altitude_reference", "WGS84_ELLIPSOID"),
+        "unit": cfg.get("unit", "meters"),
+        "blocks": cfg.get("blocks", {}),
+    })
+
+
+@app.route("/api/detect-block", methods=["POST"])
+def api_detect_block():
+    """Detect building block from GPS coordinates using existing KML geofencing."""
+    data = request.get_json() or {}
+    latitude = data.get("latitude")
+    longitude = data.get("longitude")
+    if latitude is None or longitude is None:
+        return jsonify({"success": False, "error": "Location coordinates required"}), 400
+    try:
+        lat = float(latitude)
+        lon = float(longitude)
+    except (ValueError, TypeError):
+        return jsonify({"success": False, "error": "Invalid coordinates format"}), 400
+
+    block = detect_location(lat, lon)
+    ranges = floor_detector.get_block_floor_ranges(block)
+    return jsonify({
+        "success": True,
+        "block": block,
+        "floorConfigured": len(ranges) > 0,
+        "ranges": ranges,
+    })
+
+
 @app.route("/api/push", methods=["POST"])
 def api_push():
     """Attendance Punch Endpoint - strictly handles attendance only."""
@@ -470,23 +533,40 @@ def api_push():
     except (ValueError, TypeError):
         return jsonify({"success": False, "error": "Invalid coordinates format"}), 400
 
+    raw_altitude = data.get("altitude")
+    altitude = None
+    if raw_altitude is not None and str(raw_altitude).strip() != "":
+        try:
+            altitude = float(raw_altitude)
+        except (ValueError, TypeError):
+            altitude = None
+
     block = detect_location(lat, lon)
+    floor_number = floor_detector.detect_floor(block, altitude)
     now_ist = get_ist_now()
     date_str = now_ist.strftime("%Y-%m-%d")
     timestamp = now_ist.strftime("%H:%M:%S")
 
-    print(f"[PUSH ATTENDANCE] Staff: {staff_id} | Phone: {phone_number} | Date: {date_str} | Time: {timestamp} | GPS: ({lat:.7f}, {lon:.7f}) | Block: {block}")
+    alt_log = f"{altitude:.2f}m" if altitude is not None else "N/A"
+    print(f"[PUSH ATTENDANCE] Staff: {staff_id} | Phone: {phone_number} | Date: {date_str} | Time: {timestamp} | GPS: ({lat:.7f}, {lon:.7f}) | Alt: {alt_log} | Block: {block} | Floor: {floor_number}")
 
-    # 1. Mark staff as pushed today and append to stores
-    record_push_today(staff_id, timestamp, block, lat, lon, phone_number=phone_number)
-    append_excel_record(staff_id, phone_number, date_str, timestamp, block)
-
-    # 2. Sync immediately to Attendance Google Sheet
+    # 1. Sync immediately to Attendance Google Sheet before confirming registration
     sheet_synced = False
     try:
-        sheet_synced = sync_to_google_sheet(staff_id, phone_number, date_str, timestamp, block)
+        sheet_synced = sync_to_google_sheet(staff_id, phone_number, date_str, timestamp, block, floor_number=floor_number)
     except Exception as e:
         print(f"[Google Sheet Attendance] Sync exception for {staff_id}: {e}")
+
+    if not sheet_synced:
+        return jsonify({
+            "success": False,
+            "error": "Failed to update attendance spreadsheet. Please try again.",
+            "google_sheet_synced": False,
+        }), 502
+
+    # 2. Mark staff as pushed today and append to local stores
+    record_push_today(staff_id, timestamp, block, lat, lon, phone_number=phone_number, floor_number=floor_number)
+    append_excel_record(staff_id, phone_number, date_str, timestamp, block, floor_number=floor_number)
 
     return jsonify({
         "success": True,
@@ -496,6 +576,8 @@ def api_push():
         "date": date_str,
         "time": timestamp,
         "block": block,
+        "floor_number": floor_number,
+        "altitude": altitude,
         "google_sheet_synced": sheet_synced,
     })
 
@@ -633,6 +715,7 @@ def attendance_dashboard():
             <th>Date</th>
             <th>Time</th>
             <th>Detected Block</th>
+            <th>Floor Number</th>
           </tr>
         </thead>
         <tbody>
@@ -643,10 +726,11 @@ def attendance_dashboard():
             <td>{{ r.date or '' }}</td>
             <td>{{ r.time }}</td>
             <td>{{ r.block or '-' }}</td>
+            <td>{{ r.floor_number or 'Unknown' }}</td>
           </tr>
           {% else %}
           <tr>
-            <td colspan="5" class="empty">No attendance pushes recorded yet today.</td>
+            <td colspan="6" class="empty">No attendance pushes recorded yet today.</td>
           </tr>
           {% endfor %}
         </tbody>

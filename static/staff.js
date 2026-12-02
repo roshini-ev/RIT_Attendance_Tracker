@@ -111,9 +111,91 @@ document.addEventListener('DOMContentLoaded', () => {
   // ==========================================
   // ATTENDANCE PUSH BUTTON (Strictly Attendance)
   // ==========================================
+  let isPushingAttendance = false;
+
+  async function submitAttendanceWithFix(latitude, longitude, altitude, verticalAccuracyMeters, originalText) {
+    try {
+      if (statusMessage) {
+        statusMessage.style.color = '#0369a1';
+      }
+      showMessage('Detecting block...');
+      const blockRes = await fetch('/api/detect-block', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ latitude, longitude }),
+      });
+      if (!blockRes.ok) {
+        throw new Error('Block detection failed.');
+      }
+      const blockData = await blockRes.json();
+      const detectedBlock = blockData.block || 'Outside';
+
+      if (detectedBlock !== 'Outside') {
+        showMessage('Detecting floor...');
+      }
+
+      showMessage('Registering attendance...');
+      const response = await fetch('/api/push', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          latitude,
+          longitude,
+          altitude,
+          verticalAccuracyMeters,
+          phoneNumber: isAndroid ? selectedPhoneNumber : 'Unavailable',
+          androidApp: isAndroid,
+        }),
+      });
+
+      const data = await response.json();
+
+      if (response.ok && data.success) {
+        pushButton.textContent = 'PUSHED';
+        pushButton.disabled = true;
+        pushButton.classList.add('pushed');
+        const floorVal = data.floor_number || 'Unknown';
+        const altStr = typeof data.altitude === 'number'
+          ? `${data.altitude.toFixed(2)} m`
+          : (typeof altitude === 'number' ? `${altitude.toFixed(2)} m` : 'Unavailable');
+        if (statusMessage) {
+          statusMessage.style.color = '#166534';
+          statusMessage.innerHTML =
+            `<div style="margin-top:8px;padding:8px 10px;background:#ecfdf5;border:1px solid #a7f3d0;border-radius:8px;text-align:left;font-size:12px;line-height:1.45;color:#065f46;">` +
+            `<div style="font-weight:700;text-align:center;margin-bottom:4px;">ATTENDANCE REGISTERED SUCCESSFULLY</div>` +
+            `<div><strong>Staff ID:</strong> ${data.staff_id || staffId}</div>` +
+            `<div><strong>Block:</strong> ${data.block || detectedBlock}</div>` +
+            `<div><strong>Floor:</strong> ${floorVal}</div>` +
+            `<div><strong>GPS Altitude:</strong> ${altStr}</div>` +
+            `<div><strong>Timestamp:</strong> ${data.time || ''}</div>` +
+            `</div>`;
+        }
+      } else {
+        if (data.alreadyPushed || (data.error || '').toLowerCase().includes('already')) {
+          pushButton.textContent = 'PUSHED';
+          pushButton.disabled = true;
+          pushButton.classList.add('pushed');
+          clearMessage();
+          return;
+        }
+        if (statusMessage) statusMessage.style.color = '#c62828';
+        pushButton.disabled = isAndroid && !selectedPhoneNumber;
+        pushButton.textContent = originalText;
+        showMessage(data.error || data.message || 'Failed to record push.');
+      }
+    } catch (err) {
+      if (statusMessage) statusMessage.style.color = '#c62828';
+      pushButton.disabled = isAndroid && !selectedPhoneNumber;
+      pushButton.textContent = originalText;
+      showMessage('Backend unavailable. Please try again.');
+    } finally {
+      isPushingAttendance = false;
+    }
+  }
+
   if (pushButton) {
     pushButton.addEventListener('click', () => {
-      if (pushButton.disabled) return;
+      if (pushButton.disabled || isPushingAttendance) return;
 
       if (isAndroid) {
         let nativePhone = '';
@@ -131,63 +213,68 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       clearMessage();
-
-      if (!navigator.geolocation) {
-        showMessage('Unable to determine your location. Please try again.');
-        return;
-      }
-
+      isPushingAttendance = true;
       pushButton.disabled = true;
       const originalText = pushButton.textContent;
       pushButton.textContent = '...';
 
-      navigator.geolocation.getCurrentPosition(
-        async (position) => {
-          const latitude = position.coords.latitude;
-          const longitude = position.coords.longitude;
-
-          try {
-            const response = await fetch('/api/push', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({
-                latitude,
-                longitude,
-                phoneNumber: isAndroid ? selectedPhoneNumber : 'Unavailable',
-                androidApp: isAndroid,
-              }),
-            });
-
-            const data = await response.json();
-
-            if (response.ok && data.success) {
-              pushButton.textContent = 'PUSHED';
-              pushButton.disabled = true;
-              pushButton.classList.add('pushed');
-              clearMessage();
-            } else {
-              if (data.alreadyPushed || (data.error || '').toLowerCase().includes('already')) {
-                pushButton.textContent = 'PUSHED';
-                pushButton.disabled = true;
-                pushButton.classList.add('pushed');
-                clearMessage();
-                return;
-              }
-              pushButton.disabled = isAndroid && !selectedPhoneNumber;
-              pushButton.textContent = originalText;
-              showMessage(data.error || 'Failed to record push.');
-            }
-          } catch (err) {
-            pushButton.disabled = isAndroid && !selectedPhoneNumber;
-            pushButton.textContent = originalText;
-            showMessage('Network error. Please try again.');
-          }
-        },
-        (error) => {
+      if (isAndroid && window.AndroidBridge && typeof window.AndroidBridge.requestSatelliteGpsFix === 'function') {
+        if (statusMessage) statusMessage.style.color = '#0369a1';
+        showMessage('Reading satellite GPS altitude...');
+        window.onNativeSatelliteGpsSuccess = (fix) => {
+          delete window.onNativeSatelliteGpsSuccess;
+          delete window.onNativeSatelliteGpsError;
+          submitAttendanceWithFix(
+            fix.latitude,
+            fix.longitude,
+            typeof fix.altitude === 'number' ? fix.altitude : null,
+            typeof fix.verticalAccuracyMeters === 'number' ? fix.verticalAccuracyMeters : null,
+            originalText
+          );
+        };
+        window.onNativeSatelliteGpsError = (_code, message) => {
+          delete window.onNativeSatelliteGpsSuccess;
+          delete window.onNativeSatelliteGpsError;
+          isPushingAttendance = false;
           pushButton.disabled = isAndroid && !selectedPhoneNumber;
           pushButton.textContent = originalText;
+          if (statusMessage) statusMessage.style.color = '#c62828';
+          showMessage(message || 'Unable to acquire satellite GPS fix.');
+        };
+        try {
+          window.AndroidBridge.requestSatelliteGpsFix();
+        } catch (e) {
+          isPushingAttendance = false;
+          pushButton.disabled = isAndroid && !selectedPhoneNumber;
+          pushButton.textContent = originalText;
+          if (statusMessage) statusMessage.style.color = '#c62828';
+          showMessage('Unable to start satellite GPS.');
+        }
+        return;
+      }
+
+      if (!navigator.geolocation) {
+        isPushingAttendance = false;
+        pushButton.disabled = isAndroid && !selectedPhoneNumber;
+        pushButton.textContent = originalText;
+        showMessage('Unable to determine your location. Please try again.');
+        return;
+      }
+
+      if (statusMessage) statusMessage.style.color = '#0369a1';
+      showMessage('Reading satellite GPS altitude...');
+      navigator.geolocation.getCurrentPosition(
+        (position) => {
+          const latitude = position.coords.latitude;
+          const longitude = position.coords.longitude;
+          const altitude = typeof position.coords.altitude === 'number' ? position.coords.altitude : null;
+          submitAttendanceWithFix(latitude, longitude, altitude, null, originalText);
+        },
+        (error) => {
+          isPushingAttendance = false;
+          pushButton.disabled = isAndroid && !selectedPhoneNumber;
+          pushButton.textContent = originalText;
+          if (statusMessage) statusMessage.style.color = '#c62828';
 
           if (error.code === error.PERMISSION_DENIED) {
             showMessage('Location required');

@@ -53,4 +53,28 @@ public class WebAppInterface {
         }
         return mainActivity.getConfirmedPhoneNumber();
     }
+
+    @JavascriptInterface
+    public void requestSatelliteGpsFix() {
+        if (!mainActivity.isTrustedOrigin()) {
+            return;
+        }
+        mainActivity.runOnUiThread(mainActivity::handleRequestSatelliteGpsFix);
+    }
+
+    @JavascriptInterface
+    public void cancelSatelliteGpsFix() {
+        if (!mainActivity.isTrustedOrigin()) {
+            return;
+        }
+        mainActivity.runOnUiThread(mainActivity::handleCancelSatelliteGpsFix);
+    }
+
+    @JavascriptInterface
+    public void openLocationSettings() {
+        if (!mainActivity.isTrustedOrigin()) {
+            return;
+        }
+        mainActivity.runOnUiThread(mainActivity::openDeviceLocationSettings);
+    }
 }
