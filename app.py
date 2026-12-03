@@ -154,8 +154,14 @@ def record_push_today(staff_id: str, timestamp: str, block: str, lat: float = No
         pass
 
 
-# Default Google Sheets Webhook URL (verified working Apps Script web app for attendance)
+# Default Attendance Google Spreadsheet ID & Apps Script Webhook fallback
+DEFAULT_ATTENDANCE_SPREADSHEET_ID = "1MFgjCapfJ9FNzIkYGBVCc0xBPQO-JaOdYD7R3uxCpJU"
 DEFAULT_GOOGLE_SHEET_WEBHOOK = "https://script.google.com/macros/s/AKfycbwre5bpwFPjLs7PmAMNvdfaZzx1LgYjP8UbUHghUsuJgnGAO3himq9MUethM1xZPyqW/exec"
+
+
+def get_attendance_spreadsheet_id() -> str:
+    """Return the Attendance Google Spreadsheet ID from env or default."""
+    return os.environ.get("ATTENDANCE_SPREADSHEET_ID", "").strip() or DEFAULT_ATTENDANCE_SPREADSHEET_ID
 
 
 def get_google_sheet_webhook() -> str:
@@ -175,8 +181,90 @@ def get_google_sheet_webhook() -> str:
     return DEFAULT_GOOGLE_SHEET_WEBHOOK
 
 
+def _col_index_to_letter(idx_zero_based: int) -> str:
+    """Convert 0-based column index to A1 column letter (0 -> A, 26 -> AA)."""
+    result = ""
+    n = idx_zero_based + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        result = chr(65 + rem) + result
+    return result
+
+
 def sync_to_google_sheet(staff_id: str, phone_number: str, date_str: str, timestamp: str, block: str, floor_number: str = "Unknown") -> bool:
-    """Append one punch row to the linked Attendance Google Sheet via its Apps Script webhook."""
+    """Append one punch row to the Attendance Google Sheet via Sheets API v4 (with webhook fallback)."""
+    sheet_id = get_attendance_spreadsheet_id()
+    sheets_svc, _, _ = remarks_sheet.get_google_services()
+
+    if sheet_id and sheets_svc:
+        try:
+            meta = sheets_svc.spreadsheets().get(
+                spreadsheetId=sheet_id,
+                fields="sheets(properties(sheetId,title))",
+            ).execute()
+            sheet_title = meta["sheets"][0]["properties"]["title"]
+
+            header_res = sheets_svc.spreadsheets().values().get(
+                spreadsheetId=sheet_id,
+                range=f"'{sheet_title}'!1:1",
+            ).execute()
+            headers = header_res.get("values", [[]])[0] if header_res.get("values") else []
+
+            if not headers:
+                headers = ["Staff ID", "Phone Number", "Date", "Time", "Block", "Floor Number"]
+                sheets_svc.spreadsheets().values().update(
+                    spreadsheetId=sheet_id,
+                    range=f"'{sheet_title}'!A1:F1",
+                    valueInputOption="RAW",
+                    body={"values": [headers]},
+                ).execute()
+            else:
+                norm = [str(h or "").strip().lower() for h in headers]
+                if "floor number" not in norm and "floor" not in norm:
+                    col_letter = _col_index_to_letter(len(headers))
+                    sheets_svc.spreadsheets().values().update(
+                        spreadsheetId=sheet_id,
+                        range=f"'{sheet_title}'!{col_letter}1",
+                        valueInputOption="RAW",
+                        body={"values": [["Floor Number"]]},
+                    ).execute()
+                    headers.append("Floor Number")
+
+            norm_headers = [str(h or "").strip().lower() for h in headers]
+            row_values = [""] * len(norm_headers)
+            for idx, h in enumerate(norm_headers):
+                if h == "staff id":
+                    row_values[idx] = staff_id
+                elif h == "phone number":
+                    row_values[idx] = phone_number
+                elif h == "date":
+                    row_values[idx] = date_str
+                elif h in ("time", "timestamp"):
+                    row_values[idx] = timestamp
+                elif h in ("block", "detected block", "location"):
+                    row_values[idx] = block
+                elif h in ("floor number", "floor"):
+                    row_values[idx] = floor_number
+
+            # Determine true last non-empty row so blank rows earlier in the sheet
+            # do not cause Sheets API append() to insert mid-sheet.
+            all_rows_res = sheets_svc.spreadsheets().values().get(
+                spreadsheetId=sheet_id,
+                range=f"'{sheet_title}'!A:A",
+            ).execute()
+            next_row = len(all_rows_res.get("values", [])) + 1
+            end_col_letter = _col_index_to_letter(len(norm_headers) - 1)
+            sheets_svc.spreadsheets().values().update(
+                spreadsheetId=sheet_id,
+                range=f"'{sheet_title}'!A{next_row}:{end_col_letter}{next_row}",
+                valueInputOption="RAW",
+                body={"values": [row_values]},
+            ).execute()
+            print(f"[Google Sheet Attendance] Synced via Sheets API {staff_id} ({timestamp}, {block}, Floor: {floor_number}) at row {next_row}")
+            return True
+        except Exception as e:
+            print(f"[Google Sheet Attendance] Sheets API sync failed for {staff_id}: {e}")
+
     webhook_url = get_google_sheet_webhook()
     if not webhook_url:
         print("[Google Sheet Attendance] No webhook URL configured")
